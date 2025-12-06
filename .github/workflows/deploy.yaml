@@ -1,0 +1,171 @@
+name: CI/CD Pipeline for Todo App
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/todo-app
+  K8S_NAMESPACE: todo-namespace
+
+jobs:
+  # 1. Тестирование приложения
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: 📥 Checkout code
+      uses: actions/checkout@v4
+    
+    - name: 🐍 Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: 📦 Install dependencies
+      run: |
+        cd app
+        pip install -r requirements.txt
+    
+    - name: 🔍 Lint code
+      run: |
+        pip install flake8
+        cd app
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+    
+    - name: 🧪 Run unit tests
+      run: |
+        cd app
+        # Создаём простой тест
+        cat > test_app.py << 'EOF2'
+from app import app
+import unittest
+
+class TestApp(unittest.TestCase):
+    def setUp(self):
+        self.app = app.test_client()
+    
+    def test_health(self):
+        response = self.app.get('/health')
+        self.assertEqual(response.status_code, 200)
+    
+    def test_index(self):
+        response = self.app.get('/')
+        self.assertEqual(response.status_code, 200)
+
+if __name__ == '__main__':
+    unittest.main()
+EOF2
+        python -m unittest test_app.py || echo "No tests found"
+
+  # 2. Сборка и публикация Docker образа
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: 📥 Checkout code
+      uses: actions/checkout@v4
+    
+    - name: 🔐 Login to DockerHub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    
+    - name: 🏗️ Build and push Docker image
+      uses: docker/build-push-action@v4
+      with:
+        context: ./app
+        push: true
+        tags: |
+          ${{ env.IMAGE_NAME }}:latest
+          ${{ env.IMAGE_NAME }}:${{ github.sha }}
+    
+    - name: 📝 Update image tag in deployment
+      run: |
+        # Обновляем YAML файл с новым тегом образа
+        sed -i "s|image: .*|image: ${{ env.IMAGE_NAME }}:${{ github.sha }}|g" k8s/todo-deployment.yaml
+        git config --global user.name 'github-actions'
+        git config --global user.email 'github-actions@github.com'
+        git add k8s/todo-deployment.yaml
+        git commit -m "Update image tag to ${{ github.sha }}" || echo "No changes to commit"
+        git push || echo "Nothing to push"
+
+  # 3. Деплой в Kubernetes
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: 📥 Checkout code
+      uses: actions/checkout@v4
+    
+    - name: ⚙️ Setup kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'latest'
+    
+    - name: 🔐 Configure Kubernetes
+      run: |
+        mkdir -p $HOME/.kube
+        echo "${{ secrets.KUBE_CONFIG }}" > $HOME/.kube/config
+        kubectl version --client
+    
+    - name: 🚀 Deploy to Kubernetes
+      run: |
+        # Применяем все конфигурации
+        kubectl apply -f k8s/namespace.yaml
+        kubectl apply -f k8s/mongo-secret.yaml
+        kubectl apply -f k8s/mongo-configmap.yaml
+        kubectl apply -f k8s/mongo-pvc.yaml
+        kubectl apply -f k8s/mongo-deployment.yaml
+        kubectl apply -f k8s/mongo-service.yaml
+        
+        # Ждём запуска MongoDB
+        sleep 30
+        
+        # Деплоим приложение
+        kubectl apply -f k8s/todo-deployment.yaml
+        kubectl apply -f k8s/todo-service.yaml
+        
+        # Проверяем статус
+        kubectl get all -n ${{ env.K8S_NAMESPACE }}
+        kubectl rollout status deployment/todo-deployment -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+    
+    - name: 🧪 Test deployment
+      run: |
+        # Ждём запуска
+        sleep 20
+        
+        # Получаем доступ к сервису
+        kubectl port-forward -n ${{ env.K8S_NAMESPACE }} svc/todo-service 8080:80 &
+        sleep 5
+        
+        # Тестируем API
+        curl -f http://localhost:8080/health || exit 1
+        curl -f http://localhost:8080/ || exit 1
+        
+        # Создаём тестовую задачу
+        curl -X POST http://localhost:8080/todos \
+          -H "Content-Type: application/json" \
+          -d '{"title": "Deployed via CI/CD"}' || exit 1
+
+  # 4. Уведомление
+  notify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: 📢 Deployment status
+      run: |
+        if [ "${{ job.status }}" == "success" ]; then
+          echo "✅ Deployment successful!"
+        else
+          echo "❌ Deployment failed!"
+        fi

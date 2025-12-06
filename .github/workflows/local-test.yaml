@@ -1,0 +1,53 @@
+name: Local Development Test
+
+on:
+  workflow_dispatch:  # Позволяет запускать вручную
+  push:
+    branches: [develop, feature/*]
+
+jobs:
+  local-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: 📥 Checkout code
+      uses: actions/checkout@v4
+    
+    - name: 🏗️ Build and test locally
+      run: |
+        echo "=== Project Structure ==="
+        find . -type f -name "*.py" -o -name "*.yaml" -o -name "Dockerfile" | head -20
+        
+        echo -e "\n=== Checking app/ ==="
+        ls -la app/
+        
+        echo -e "\n=== Checking k8s/ ==="
+        ls -la k8s/
+        
+        echo -e "\n=== Sample YAML validation ==="
+        if command -v yq &> /dev/null; then
+          yq eval '.' k8s/namespace.yaml && echo "✅ namespace.yaml is valid"
+        else
+          echo "yq not installed, skipping YAML validation"
+        fi
+        
+        echo -e "\n=== Python syntax check ==="
+        python3 -m py_compile app/app.py && echo "✅ app.py compiles successfully"
+        
+        echo -e "\n=== Requirements check ==="
+        test -f app/requirements.txt && echo "✅ requirements.txt exists" || echo "❌ requirements.txt missing"
+        
+        echo -e "\n=== Dockerfile check ==="
+        test -f app/Dockerfile && echo "✅ Dockerfile exists" || echo "❌ Dockerfile missing"
+    
+    - name: 📋 Generate checklist
+      run: |
+        echo "## Deployment Checklist" > checklist.md
+        echo "" >> checklist.md
+        echo "- [ ] Docker image built: docker build -t todo-app ./app/" >> checklist.md
+        echo "- [ ] Minikube started: minikube start" >> checklist.md
+        echo "- [ ] Docker image loaded: minikube image load todo-app" >> checklist.md
+        echo "- [ ] Kubernetes resources applied: kubectl apply -f k8s/" >> checklist.md
+        echo "- [ ] Service exposed: minikube service todo-service -n todo-namespace" >> checklist.md
+        echo "- [ ] API tested: curl [service-url]/" >> checklist.md
+        cat checklist.md
